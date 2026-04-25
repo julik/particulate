@@ -2,6 +2,7 @@
 
 require_relative "server/env_builder"
 require_relative "server/response_encoder"
+require_relative "server/body"
 
 module Particulate
   # Mountable Rack app that accepts a multipart/mixed batch POST and
@@ -64,16 +65,17 @@ module Particulate
       base_uuid = Protocol.generate_base_uuid
       encoder = MultipartEncoder.new
 
-      encoded_parts = raw_parts.each_with_index.map do |raw, positional_index|
-        index = raw.call_index || positional_index
-        embedded = dispatch_part(env, raw, index)
-        {
-          content_id: Protocol.format_response_content_id(base_uuid, index),
-          embedded_message: embedded
-        }
-      end
+      body = Body.new(
+        raw_parts: raw_parts,
+        encoder: encoder,
+        base_uuid: base_uuid,
+        dispatch: ->(raw, index) { dispatch_part(env, raw, index) }
+      )
 
-      [200, {"content-type" => encoder.content_type}, [encoder.encode(encoded_parts)]]
+      # Deliberately no Content-Length: lets Rack-compatible servers
+      # apply Transfer-Encoding: chunked automatically and flush each
+      # part as we yield it.
+      [200, {"content-type" => encoder.content_type}, body]
     rescue Particulate::ParseError => e
       bad_request("malformed batch: #{e.message}")
     end

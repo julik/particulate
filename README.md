@@ -38,6 +38,8 @@ run Rack::URLMap.new(
 
 A per-call exception is reported as a 500 response part; the outer batch stays 200 unless the batch itself is malformed.
 
+The server returns the multipart body as a Rack-Enumerable, yielding one chunk per inner part plus a final close delimiter. Because no `Content-Length` is set, Rack-compatible servers (Puma, Falcon, …) apply `Transfer-Encoding: chunked` automatically and flush each part to the wire as soon as it's produced. This works on both Rack 2.2+ and Rack 3 — no streaming-callable bodies required.
+
 ## Client
 
 ```ruby
