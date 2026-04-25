@@ -70,30 +70,17 @@ class ClientStreamingTest < Minitest::Test
     callback_order.each { |kind, body| assert_includes body, kind.to_s }
   end
 
-  def test_fast_callback_fires_before_slow_completes_when_a_third_part_lands_between_them
-    # Each part can only be yielded by the streaming decoder once
-    # the *next* part's leading boundary arrives — that is what
-    # delimits the previous part's body in the multipart wire
-    # format. So with two parts (fast + slow), the fast callback
-    # can't fire until slow's chunk arrives, which is when slow
-    # completes; the streaming benefit is degenerate for that
-    # specific shape.
-    #
-    # With three parts where fast and medium both finish well
-    # before slow, the picture lights up: fast's callback fires
-    # when medium's chunk lands (at ~20 ms), and that is well
-    # before /slow completes (~50 ms). This is the property
-    # streaming actually provides.
-    #
-    # A future Content-Length-aware decoder could yield each part
-    # as soon as its declared bytes arrive, without waiting for
-    # the next boundary, eliminating the one-part lag entirely.
+  def test_fast_callback_fires_before_slow_completes_with_only_two_parts
+    # The decoder is Content-Length aware, so each part is yielded
+    # as soon as its declared body bytes have arrived — without
+    # waiting for the next part's leading boundary to delimit it.
+    # The streaming benefit therefore holds even for a 2-part
+    # batch with one fast + one slow call.
     fast_callback_time = nil
 
     @client.batch do |b|
-      b.get("/slow")   { |_| }
-      b.get("/medium") { |_| }
-      b.get("/fast")   { |_| fast_callback_time = Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      b.get("/slow") { |_| }
+      b.get("/fast") { |_| fast_callback_time = Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     end
 
     slow_completion_time = @inner.completion_log.find { |path, _| path == "/slow" }&.last

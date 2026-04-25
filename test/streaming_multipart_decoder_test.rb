@@ -305,6 +305,113 @@ class StreamingMultipartDecoderTest < Minitest::Test
     assert_equal 413, parts[0].status
   end
 
+  # ===== Content-Length fast path =====
+
+  def test_yields_part_as_soon_as_content_length_bytes_arrive_without_next_boundary
+    # Construct the wire form by hand so we can feed it in two
+    # phases: first phase contains the entire first part *up to
+    # but not including* the next boundary token. With the
+    # Content-Length fast path, the decoder should yield part 0
+    # without waiting for phase 2.
+    boundary = "FAST"
+    msg_a = H.serialize_request(
+      H::Request.new(
+        method: "GET", request_target: "/a",
+        headers: [["Host", "ex"], ["Content-Length", "0"]]
+      )
+    )
+    msg_b = H.serialize_request(
+      H::Request.new(
+        method: "GET", request_target: "/b",
+        headers: [["Host", "ex"], ["Content-Length", "0"]]
+      )
+    )
+
+    part_a = +""
+    part_a << "Content-Type: application/http\r\n"
+    part_a << "Content-ID: <fast+0>\r\n"
+    part_a << "Content-Length: #{msg_a.bytesize}\r\n"
+    part_a << "Content-Transfer-Encoding: binary\r\n"
+    part_a << "\r\n"
+    part_a << msg_a
+
+    part_b = +""
+    part_b << "Content-Type: application/http\r\n"
+    part_b << "Content-ID: <fast+1>\r\n"
+    part_b << "Content-Length: #{msg_b.bytesize}\r\n"
+    part_b << "Content-Transfer-Encoding: binary\r\n"
+    part_b << "\r\n"
+    part_b << msg_b
+
+    phase_one = "--#{boundary}\r\n#{part_a}"   # part 0 only — no next boundary
+    phase_two = "\r\n--#{boundary}\r\n#{part_b}\r\n--#{boundary}--\r\n"
+
+    decoder = Particulate::StreamingMultipartDecoder.new(boundary: boundary)
+    parts_after_phase_one = []
+    decoder.feed(phase_one) { |p| parts_after_phase_one << p }
+
+    assert_equal 1, parts_after_phase_one.size,
+      "Content-Length fast path should yield part 0 without waiting for the next boundary"
+    assert_kind_of Particulate::MultipartDecoder::RawPart, parts_after_phase_one[0]
+    assert_equal 0, parts_after_phase_one[0].call_index
+
+    parts_after_phase_two = []
+    decoder.feed(phase_two) { |p| parts_after_phase_two << p }
+    decoder.finish! { |p| parts_after_phase_two << p }
+
+    assert_equal 1, parts_after_phase_two.size
+    assert_equal 1, parts_after_phase_two[0].call_index
+  end
+
+  def test_falls_back_to_boundary_search_when_content_length_missing
+    # Build a wire form whose parts have NO Content-Length header.
+    # The decoder should still find each part — via the regex
+    # boundary search — and yield them correctly.
+    boundary = "NOLEN"
+    msg = H.serialize_request(
+      H::Request.new(method: "GET", request_target: "/x", headers: [["Host", "ex"]])
+    )
+    part = +""
+    part << "Content-Type: application/http\r\n"
+    part << "Content-ID: <nolen+0>\r\n"
+    part << "\r\n"
+    part << msg
+
+    body = "--#{boundary}\r\n#{part}\r\n--#{boundary}\r\n#{part.sub("nolen+0", "nolen+1")}\r\n--#{boundary}--\r\n"
+
+    parts = decode(body, boundary)
+    assert_equal 2, parts.size
+    assert_equal [0, 1], parts.map(&:call_index)
+  end
+
+  def test_content_length_aware_oversize_check_fires_before_reading_body
+    # Build a part with Content-Length that already exceeds the
+    # cap. The decoder should switch to skip mode immediately and
+    # yield 413 once it finds the next boundary — without ever
+    # accumulating the oversize body.
+    boundary = "BIG"
+    msg = H.serialize_request(
+      H::Request.new(
+        method: "POST", request_target: "/big",
+        headers: [["Host", "ex"], ["Content-Length", "100000"]],
+        body: "x" * 100_000
+      )
+    )
+    part = +""
+    part << "Content-Type: application/http\r\n"
+    part << "Content-ID: <big+0>\r\n"
+    part << "Content-Length: #{msg.bytesize}\r\n"
+    part << "\r\n"
+    part << msg
+
+    body = "--#{boundary}\r\n#{part}\r\n--#{boundary}--\r\n"
+
+    parts = decode(body, boundary, max_part_bytes: 1024)
+    assert_equal 1, parts.size
+    assert_kind_of Particulate::MultipartDecoder::PartError, parts[0]
+    assert_equal 413, parts[0].status
+  end
+
   def test_lf_only_separators_tolerated
     boundary = "LF"
     body = +""
