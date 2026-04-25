@@ -33,17 +33,22 @@ module Particulate
     # @param allow_methods [Array<String>] HTTP methods we forward; others
     #   are returned as 405 parts to the client.
     # @param auth_inheritance [Symbol] :inherit, :strict, or :ignore.
+    # @param dispatcher [#dispatch] strategy that runs the per-call jobs.
+    #   Defaults to +Dispatchers::Sequential.new+; swap in a threaded or
+    #   async-fiber variant for concurrent fanout.
     # @param on_error [Proc, nil] optional callback invoked as
     #   on_error.call(request, exception) when an inner call raises.
     def initialize(inner_app,
       max_calls: DEFAULT_MAX_CALLS,
       allow_methods: DEFAULT_ALLOW_METHODS,
       auth_inheritance: :inherit,
+      dispatcher: SequentialDispatcher.new,
       on_error: nil)
       @inner_app = inner_app
       @max_calls = max_calls
       @allow_methods = allow_methods.map(&:upcase).freeze
       @env_builder = EnvBuilder.new(auth_inheritance: auth_inheritance)
+      @dispatcher = dispatcher
       @on_error = on_error
     end
 
@@ -69,7 +74,8 @@ module Particulate
         raw_parts: raw_parts,
         encoder: encoder,
         base_uuid: base_uuid,
-        dispatch: ->(raw, index) { dispatch_part(env, raw, index) }
+        dispatcher: @dispatcher,
+        dispatch_proc: ->(raw, index) { dispatch_part(env, raw, index) }
       )
 
       # Deliberately no Content-Length: lets Rack-compatible servers
