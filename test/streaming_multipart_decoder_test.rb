@@ -225,6 +225,86 @@ class StreamingMultipartDecoderTest < Minitest::Test
     assert_equal 2, enum.to_a.size
   end
 
+  # ===== Push-mode (feed + finish!) =====
+
+  def test_push_mode_yields_parts_progressively_as_chunks_are_fed
+    body, boundary = make_body(%w[/a /b /c])
+    decoder = Particulate::StreamingMultipartDecoder.new(boundary: boundary)
+    parts = []
+
+    # Feed the body in 8-byte chunks, observing how many parts have
+    # been yielded after each feed.
+    parts_after_each_feed = []
+    body.bytes.each_slice(8) do |slice|
+      decoder.feed(slice.pack("C*")) { |p| parts << p }
+      parts_after_each_feed << parts.size
+    end
+    decoder.finish! { |p| parts << p }
+
+    assert_equal 3, parts.size
+    parts.each { |p| assert_kind_of Particulate::MultipartDecoder::RawPart, p }
+
+    # The progression should not jump from 0 to 3 in one feed — there
+    # should be at least one feed where the count increments.
+    transitions = parts_after_each_feed.uniq
+    assert_operator transitions.size, :>=, 3,
+      "expected at least 3 distinct part counts during feed sequence, got #{parts_after_each_feed.inspect}"
+  end
+
+  def test_push_mode_finish_yields_no_part_for_clean_close_delimiter
+    body, boundary = make_body(%w[/a])
+    decoder = Particulate::StreamingMultipartDecoder.new(boundary: boundary)
+    parts = []
+    decoder.feed(body) { |p| parts << p }
+    finish_yielded = []
+    decoder.finish! { |p| finish_yielded << p }
+
+    assert_equal 1, parts.size
+    assert_empty finish_yielded
+  end
+
+  def test_push_mode_finish_raises_when_no_boundary_was_ever_seen
+    decoder = Particulate::StreamingMultipartDecoder.new(boundary: "X")
+    decoder.feed("just some random text") { |_| }
+    assert_raises(Particulate::ParseError) do
+      decoder.finish! { |_| }
+    end
+  end
+
+  def test_push_mode_max_body_bytes_raises_during_feed
+    body, boundary = make_body(%w[/a /b])
+    decoder = Particulate::StreamingMultipartDecoder.new(
+      boundary: boundary, max_body_bytes: body.bytesize / 2
+    )
+    assert_raises(Particulate::BodyTooLargeError) do
+      decoder.feed(body) { |_| }
+    end
+  end
+
+  def test_push_mode_oversize_part_yields_413_in_its_slot
+    big_payload = "x" * 4000
+    big_request = H::Request.new(
+      method: "POST", request_target: "/big",
+      headers: [["Host", "ex"], ["Content-Length", big_payload.bytesize.to_s]],
+      body: big_payload
+    )
+    encoder = Particulate::MultipartEncoder.new(boundary: "BIG")
+    base = Particulate::Protocol.generate_base_uuid
+    body = encoder.encode([{
+      content_id: Particulate::Protocol.format_request_content_id(base, 0),
+      embedded_message: H.serialize_request(big_request)
+    }])
+
+    decoder = Particulate::StreamingMultipartDecoder.new(boundary: "BIG", max_part_bytes: 256)
+    parts = []
+    decoder.feed(body) { |p| parts << p }
+    decoder.finish! { |p| parts << p }
+
+    assert_equal 1, parts.size
+    assert_kind_of Particulate::MultipartDecoder::PartError, parts[0]
+    assert_equal 413, parts[0].status
+  end
+
   def test_lf_only_separators_tolerated
     boundary = "LF"
     body = +""

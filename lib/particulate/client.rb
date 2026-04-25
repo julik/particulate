@@ -3,11 +3,13 @@
 require_relative "client/call"
 require_relative "client/result"
 require_relative "client/batch"
+require_relative "client/streaming_response"
 
 module Particulate
-  # Client side of the protocol: buffers N outbound HTTP requests, ships
-  # them as a single multipart/mixed POST, fans the multiplexed response
-  # back out to per-call callbacks.
+  # Client side of the protocol: buffers N outbound HTTP requests,
+  # ships them as a single multipart/mixed POST, fans the
+  # multiplexed response back out to per-call callbacks **as parts
+  # land** rather than after the full response is buffered.
   #
   #   client = Particulate::Client.new("https://api.example.com/batch",
   #     default_headers: {"Authorization" => "Bearer ..."})
@@ -16,7 +18,9 @@ module Particulate
   #     b.get("/users/1")          { |r| puts r.json["name"] }
   #     b.post("/orders", json: {item_id: 42}) { |r| puts r.status }
   #   end
-  #   # results: Array<Result> in submission order.
+  #   # results: Array<Result> in submission order; callbacks
+  #   # fired progressively as the streaming server flushed each
+  #   # part to the wire.
   class Client
     module Transports
       autoload :NetHttp, File.expand_path("client/transports/net_http", __dir__)
@@ -43,7 +47,7 @@ module Particulate
     end
 
     # Send a populated Batch and return its results, firing per-call
-    # callbacks as parts are decoded.
+    # callbacks as parts are decoded off the wire.
     def send!(batch)
       raise ArgumentError, "empty batch" if batch.calls.empty?
 
@@ -59,10 +63,10 @@ module Particulate
       end
       body = encoder.encode(parts)
 
-      status, _headers, response_body = @transport.call(@url, encoder.content_type, body, @default_headers)
-      raise TransportError.new(status, response_body) unless (200..299).cover?(status)
+      response = @transport.call(@url, encoder.content_type, body, @default_headers)
+      raise TransportError.new(response.status, nil) unless (200..299).cover?(response.status)
 
-      decode_and_correlate(response_body, _headers, batch)
+      stream_decode_and_correlate(response, batch)
     end
 
     class TransportError < Error
@@ -71,7 +75,7 @@ module Particulate
       def initialize(status, body)
         @status = status
         @body = body
-        super("batch endpoint returned #{status}: #{body.to_s.byteslice(0, 200)}")
+        super("batch endpoint returned #{status}")
       end
     end
 
@@ -80,8 +84,9 @@ module Particulate
     def derive_default_call_headers
       out = {}
       @default_headers.each do |k, v|
-        # The outer Authorization is sent on the wrapper request; per-call
-        # auth is independent. Don't auto-copy it into every inner call.
+        # The outer Authorization is sent on the wrapper request;
+        # per-call auth is independent. Don't auto-copy it into
+        # every inner call.
         next if k.to_s.downcase == "authorization"
         next if k.to_s.downcase == "content-type"
         out[k] = v
@@ -89,24 +94,59 @@ module Particulate
       out
     end
 
-    def decode_and_correlate(response_body, response_headers, batch)
-      content_type = response_headers["content-type"] || response_headers["Content-Type"]
-      boundary = Protocol.extract_boundary(content_type)
+    # Drive the streaming decoder from the response's chunk
+    # Enumerator, materializing per-call Results and firing
+    # callbacks as soon as each part lands.
+    def stream_decode_and_correlate(response, batch)
+      boundary = response.boundary
       raise ProtocolError, "response missing multipart/mixed boundary" if boundary.nil?
 
-      raw_parts = MultipartDecoder.decode(response_body, boundary: boundary)
+      decoder = StreamingMultipartDecoder.new(boundary: boundary)
       results = Array.new(batch.calls.size)
+      positional_counter = 0
 
-      raw_parts.each_with_index do |raw, positional_index|
-        index = raw.call_index || positional_index
+      handle_part = lambda do |raw|
+        if raw.is_a?(MultipartDecoder::PartError)
+          # Server-side per-part error reached us as a synthesized
+          # part (oversize, malformed, max_calls overflow). We
+          # surface it as a Result with the error's HTTP-shaped
+          # status so the caller's callback sees the same Result
+          # type as for normal responses.
+          index = positional_counter
+          positional_counter += 1
+          call = batch.calls[index]
+          next if call.nil?
+          result = Result.new(
+            status: raw.status,
+            headers: HttpMessage::Headers.new,
+            body: raw.reason.to_s,
+            call: call
+          )
+          results[index] = result
+          call.callback&.call(result)
+          next
+        end
+
+        index = raw.call_index || positional_counter
+        positional_counter += 1
         call = batch.calls[index]
         next if call.nil? # spurious extra part — ignore rather than crash
 
         inner = HttpMessage.parse_response(raw.body)
-        result = Result.new(status: inner.status, headers: inner.headers, body: inner.body, call: call)
+        result = Result.new(
+          status: inner.status,
+          headers: inner.headers,
+          body: inner.body,
+          call: call
+        )
         results[index] = result
         call.callback&.call(result)
       end
+
+      response.body_chunks.each do |chunk|
+        decoder.feed(chunk, &handle_part)
+      end
+      decoder.finish!(&handle_part)
 
       results
     end
