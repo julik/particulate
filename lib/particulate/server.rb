@@ -34,6 +34,8 @@ module Particulate
     DEFAULT_ALLOW_METHODS = %w[GET HEAD POST PUT PATCH DELETE OPTIONS].freeze
     DEFAULT_MAX_CALLS = 256
     DEFAULT_MAX_PART_BYTES = 32 * 1024 * 1024 # 32 MiB
+    DEFAULT_MAX_BODY_BYTES = 256 * 1024 * 1024 # 256 MiB
+    READ_CHUNK_SIZE = 16 * 1024 # 16 KiB
 
     # @param inner_app [#call] the Rack app to dispatch each embedded
     #   request into. May be a plain Rack app, a Rack::URLMap, or
@@ -45,6 +47,16 @@ module Particulate
     #   slot, leaving other parts unaffected. +nil+ disables the
     #   limit. Counted at the multipart-segment level — it is the
     #   earliest opportunity, before any HTTP-level parsing.
+    # @param max_body_bytes [Integer, nil] hard cap on the total
+    #   outer body size. The body is read from +rack.input+ in
+    #   16 KiB chunks; the read is aborted with a 413 outer
+    #   response as soon as accumulated bytes exceed this cap. A
+    #   declared +Content-Length+ header that already exceeds the
+    #   cap is rejected without reading any body bytes. +nil+
+    #   disables the limit. This is the backstop against
+    #   unbounded-read attacks (50 GiB body, slow chunked-encoding
+    #   body, etc.); without it a malicious client can exhaust
+    #   memory before any per-part policy gets a chance to run.
     # @param allow_methods [Array<String>] HTTP methods we forward;
     #   others land as 405 in that part's slot.
     # @param auth_inheritance [Symbol] :inherit, :strict, or :ignore.
@@ -56,6 +68,7 @@ module Particulate
     def initialize(inner_app,
       max_calls: DEFAULT_MAX_CALLS,
       max_part_bytes: DEFAULT_MAX_PART_BYTES,
+      max_body_bytes: DEFAULT_MAX_BODY_BYTES,
       allow_methods: DEFAULT_ALLOW_METHODS,
       auth_inheritance: :inherit,
       dispatcher: SequentialDispatcher.new,
@@ -63,6 +76,7 @@ module Particulate
       @inner_app = inner_app
       @max_calls = max_calls
       @max_part_bytes = max_part_bytes
+      @max_body_bytes = max_body_bytes
       @allow_methods = allow_methods.map(&:upcase).freeze
       @env_builder = EnvBuilder.new(auth_inheritance: auth_inheritance)
       @dispatcher = dispatcher
@@ -79,14 +93,28 @@ module Particulate
       boundary = params["boundary"]
       return bad_request("missing boundary in Content-Type") if boundary.nil? || boundary.empty?
 
+      # Cheap upfront Content-Length check: if the client declared a
+      # body bigger than the cap, reject without reading a single
+      # byte off the socket.
+      if @max_body_bytes
+        declared = parse_content_length(env["CONTENT_LENGTH"])
+        if declared && declared > @max_body_bytes
+          return payload_too_large("declared Content-Length (#{declared}) exceeds max_body_bytes (#{@max_body_bytes})")
+        end
+      end
+
       body_bytes = read_outer_body(env)
 
       # Cheap upfront pre-flight: count boundary occurrences and
-      # reject the whole batch if it exceeds max_calls. This avoids
-      # spending decode work on a request the policy was always
-      # going to refuse.
+      # apply two whole-batch policies before we hand any work to
+      # the dispatcher. Catches both "body has no boundary at all"
+      # (which the lazy decoder would otherwise only surface during
+      # iteration, after we'd already returned 200 to Rack) and
+      # "batch has more parts than max_calls".
+      boundary_count = count_boundary_occurrences(body_bytes, boundary)
+      return bad_request("no boundary found in body") if boundary_count.zero?
       if @max_calls
-        n_parts = [count_boundary_occurrences(body_bytes, boundary) - 1, 0].max
+        n_parts = [boundary_count - 1, 0].max
         return bad_request("batch exceeds max_calls (#{@max_calls})") if n_parts > @max_calls
       end
 
@@ -113,6 +141,8 @@ module Particulate
       # apply Transfer-Encoding: chunked automatically and flush each
       # part as we yield it.
       [200, {"content-type" => encoder.content_type}, body]
+    rescue Particulate::BodyTooLargeError => e
+      payload_too_large(e.message)
     rescue Particulate::ParseError => e
       bad_request("malformed batch: #{e.message}")
     end
@@ -177,9 +207,39 @@ module Particulate
     def read_outer_body(env)
       input = env["rack.input"]
       return "".b if input.nil?
-      bytes = input.read.to_s.b
+
+      bytes = if @max_body_bytes
+        read_capped(input, @max_body_bytes)
+      else
+        input.read.to_s.b
+      end
+
       input.rewind if input.respond_to?(:rewind)
       bytes
+    end
+
+    # Pulls bytes off +input+ in fixed-size chunks, accumulating
+    # them into a binary buffer. Raises {BodyTooLargeError} as soon
+    # as the buffer exceeds +max+ — bounding both peak memory and
+    # the work any subsequent scan/decode will do. We allow buffer
+    # to reach +max+ exactly; the first chunk that takes us strictly
+    # above it triggers the rejection.
+    def read_capped(input, max)
+      buffer = String.new(encoding: Encoding::ASCII_8BIT, capacity: READ_CHUNK_SIZE * 4)
+      while (chunk = input.read(READ_CHUNK_SIZE))
+        buffer << chunk.b
+        if buffer.bytesize > max
+          raise BodyTooLargeError, "body exceeds max_body_bytes (#{max})"
+        end
+      end
+      buffer
+    end
+
+    def parse_content_length(value)
+      return nil if value.nil? || value.empty?
+      Integer(value, 10)
+    rescue ArgumentError
+      nil
     end
 
     # Counts occurrences of the +"--<boundary>"+ token in the body
@@ -203,6 +263,10 @@ module Particulate
 
     def bad_request(message)
       [400, {"content-type" => "text/plain"}, [message]]
+    end
+
+    def payload_too_large(message)
+      [413, {"content-type" => "text/plain"}, [message]]
     end
   end
 end

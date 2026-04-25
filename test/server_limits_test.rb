@@ -166,6 +166,108 @@ class ServerLimitsTest < Minitest::Test
     refute_empty parts
   end
 
+  # ===== max_body_bytes (the unbounded-read backstop) =====
+
+  def test_default_max_body_bytes_is_256_mib
+    assert_equal 256 * 1024 * 1024, Particulate::Server::DEFAULT_MAX_BODY_BYTES
+  end
+
+  def test_body_exceeding_cap_returns_413_outer_response
+    server = Particulate::Server.new(@inner, max_body_bytes: 256)
+    # 5 small parts: total body well over 256 bytes once boundaries
+    # and outer MIME headers are accounted for.
+    targets = (0...5).map { |i| "/long-path-to-add-some-bytes-#{i}" }
+    body, boundary = make_batch_body(targets)
+    assert_operator body.bytesize, :>, 256
+
+    status, headers, response_body = call_server(server, body, boundary)
+    assert_equal 413, status
+    full = response_body.each.to_a.join
+    assert_includes full, "max_body_bytes"
+    refute_equal "multipart/mixed", headers["content-type"][/\Amultipart\/mixed/]&.then { "multipart/mixed" }
+  end
+
+  def test_body_exactly_at_cap_passes
+    # Build a small batch, then size the cap to its exact bytesize.
+    targets = %w[/a /b]
+    body, boundary = make_batch_body(targets)
+    server = Particulate::Server.new(@inner, max_body_bytes: body.bytesize)
+    status, _headers, _body = call_server(server, body, boundary)
+    assert_equal 200, status
+  end
+
+  def test_declared_content_length_over_cap_rejected_without_reading
+    # The body itself is small, but Content-Length lies about its
+    # size. We should reject without ever calling input.read.
+    body, boundary = make_batch_body(%w[/a])
+    huge_declared = 10 * 1024 * 1024 * 1024 # 10 GiB
+    server = Particulate::Server.new(@inner, max_body_bytes: 64 * 1024 * 1024)
+
+    read_spy = []
+    input = StringIO.new(body)
+    input.define_singleton_method(:read) { |*args| read_spy << :called; super(*args) }
+
+    env = ::Rack::MockRequest.env_for(
+      "/batch",
+      method: "POST",
+      input: input,
+      "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}",
+      "CONTENT_LENGTH" => huge_declared.to_s
+    )
+    status, _headers, response_body = server.call(env)
+    assert_equal 413, status
+    assert_includes response_body.each.to_a.join, "Content-Length"
+    assert_empty read_spy, "we should reject before touching rack.input"
+  end
+
+  def test_max_body_bytes_nil_disables_cap
+    body, boundary = make_batch_body(%w[/a /b /c])
+    server = Particulate::Server.new(@inner, max_body_bytes: nil)
+    status, _headers, _body = call_server(server, body, boundary)
+    assert_equal 200, status
+  end
+
+  def test_chunked_reader_handles_empty_body
+    server = Particulate::Server.new(@inner, max_body_bytes: 1024)
+    env = ::Rack::MockRequest.env_for(
+      "/batch", method: "POST", input: "",
+      "CONTENT_TYPE" => "multipart/mixed; boundary=any"
+    )
+    # Empty body has no boundary, so we expect a 400 (malformed batch),
+    # not a crash from the chunked reader.
+    status, _headers, _body = server.call(env)
+    assert_equal 400, status
+  end
+
+  def test_chunked_reader_handles_body_split_across_many_chunks
+    # The input stream returns very small chunks per read — exercise
+    # the chunked accumulation loop hard.
+    body, boundary = make_batch_body(%w[/a /b /c])
+    server = Particulate::Server.new(@inner, max_body_bytes: 1024 * 1024)
+
+    input = StringIO.new(body)
+    # Force every read() to return at most 7 bytes — pathological
+    # chunking. The cap loop should still reassemble the full body.
+    original_read = input.method(:read)
+    input.define_singleton_method(:read) do |*args|
+      length = args.first
+      if length.nil?
+        original_read.call
+      else
+        original_read.call([length, 7].min)
+      end
+    end
+
+    env = ::Rack::MockRequest.env_for(
+      "/batch", method: "POST", input: input,
+      "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}"
+    )
+    status, headers, response_body = server.call(env)
+    assert_equal 200, status
+    parts = decode_response(headers, response_body)
+    assert_equal 3, parts.size
+  end
+
   # ===== Per-part outer-header parse failures =====
 
   def test_malformed_outer_part_yields_400_other_parts_succeed
