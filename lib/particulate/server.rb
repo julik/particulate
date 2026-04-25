@@ -35,7 +35,12 @@ module Particulate
     DEFAULT_MAX_CALLS = 256
     DEFAULT_MAX_PART_BYTES = 32 * 1024 * 1024 # 32 MiB
     DEFAULT_MAX_BODY_BYTES = 256 * 1024 * 1024 # 256 MiB
-    READ_CHUNK_SIZE = 16 * 1024 # 16 KiB
+    # Eagerly-read prefix used to validate that the body actually
+    # contains a boundary token before we hand a streaming iterator
+    # to Rack. Sized small enough to be cheap, large enough to cover
+    # the longest reasonable preamble + headers.
+    PRIMER_SIZE = 64 * 1024
+    READ_CHUNK_SIZE = 16 * 1024
 
     # @param inner_app [#call] the Rack app to dispatch each embedded
     #   request into. May be a plain Rack app, a Rack::URLMap, or
@@ -103,32 +108,50 @@ module Particulate
         end
       end
 
-      body_bytes = read_outer_body(env)
+      input = env["rack.input"] || StringIO.new("".b)
 
-      # Cheap upfront pre-flight: count boundary occurrences and
-      # apply two whole-batch policies before we hand any work to
-      # the dispatcher. Catches both "body has no boundary at all"
-      # (which the lazy decoder would otherwise only surface during
-      # iteration, after we'd already returned 200 to Rack) and
-      # "batch has more parts than max_calls".
-      boundary_count = count_boundary_occurrences(body_bytes, boundary)
-      return bad_request("no boundary found in body") if boundary_count.zero?
-      if @max_calls
-        n_parts = [boundary_count - 1, 0].max
+      # Eagerly read a primer so we can validate basic batch
+      # structure (boundary presence, max_calls when the whole body
+      # fits) before returning a streaming response body. Without
+      # this we'd return 200 to Rack and then have the decoder raise
+      # mid-stream — too late to switch the outer status. The primer
+      # is itself bounded by max_body_bytes, so the read can't be
+      # exploited for OOM.
+      primer_target = [PRIMER_SIZE, @max_body_bytes || PRIMER_SIZE].min
+      primer, primer_complete = read_primer(input, primer_target)
+
+      pattern = "--#{boundary}".b
+      unless primer.include?(pattern)
+        # Missing in the primer either because the body is
+        # malformed or because the preamble is pathologically long.
+        # Either way we refuse — we will not stream a 200 for a
+        # body whose structure we can't see.
+        return bad_request("no boundary found in first #{primer_target} bytes of body")
+      end
+
+      if @max_calls && primer_complete
+        n_parts = [primer.scan(pattern).size - 1, 0].max
         return bad_request("batch exceeds max_calls (#{@max_calls})") if n_parts > @max_calls
       end
 
       base_uuid = Protocol.generate_base_uuid
       encoder = MultipartEncoder.new
 
-      parts_iterator = MultipartDecoder.each(
-        body_bytes,
+      parts_iterator = StreamingMultipartDecoder.new(
         boundary: boundary,
-        max_part_bytes: @max_part_bytes
-      )
+        max_part_bytes: @max_part_bytes,
+        max_body_bytes: @max_body_bytes,
+        chunk_size: READ_CHUNK_SIZE
+      ).each(input, initial_buffer: primer)
+
+      # Wrap iteration with a max_calls cap. Past the limit we yield
+      # one synthetic 413 PartError and stop pulling further parts
+      # from the decoder — the dispatcher therefore never schedules
+      # work for parts the policy was always going to refuse.
+      capped_iterator = cap_at_max_calls(parts_iterator)
 
       body = Body.new(
-        parts_iterator: parts_iterator,
+        parts_iterator: capped_iterator,
         encoder: encoder,
         base_uuid: base_uuid,
         dispatcher: @dispatcher,
@@ -204,37 +227,6 @@ module Particulate
       [index || positional_index, embedded]
     end
 
-    def read_outer_body(env)
-      input = env["rack.input"]
-      return "".b if input.nil?
-
-      bytes = if @max_body_bytes
-        read_capped(input, @max_body_bytes)
-      else
-        input.read.to_s.b
-      end
-
-      input.rewind if input.respond_to?(:rewind)
-      bytes
-    end
-
-    # Pulls bytes off +input+ in fixed-size chunks, accumulating
-    # them into a binary buffer. Raises {BodyTooLargeError} as soon
-    # as the buffer exceeds +max+ — bounding both peak memory and
-    # the work any subsequent scan/decode will do. We allow buffer
-    # to reach +max+ exactly; the first chunk that takes us strictly
-    # above it triggers the rejection.
-    def read_capped(input, max)
-      buffer = String.new(encoding: Encoding::ASCII_8BIT, capacity: READ_CHUNK_SIZE * 4)
-      while (chunk = input.read(READ_CHUNK_SIZE))
-        buffer << chunk.b
-        if buffer.bytesize > max
-          raise BodyTooLargeError, "body exceeds max_body_bytes (#{max})"
-        end
-      end
-      buffer
-    end
-
     def parse_content_length(value)
       return nil if value.nil? || value.empty?
       Integer(value, 10)
@@ -242,15 +234,49 @@ module Particulate
       nil
     end
 
-    # Counts occurrences of the +"--<boundary>"+ token in the body
-    # without materializing an intermediate array. The body of a
-    # well-formed N-part batch contains N+1 occurrences (one per
-    # part start, plus the close delimiter +"--<boundary>--"+).
-    def count_boundary_occurrences(bytes, boundary)
-      pattern = "--#{boundary}".b
-      count = 0
-      bytes.b.scan(pattern) { count += 1 }
-      count
+    # Reads up to +target+ bytes from +input+. Returns [bytes,
+    # complete?]. +complete?+ is true when EOF was reached during the
+    # read (so the primer holds the entire body).
+    def read_primer(input, target)
+      buffer = String.new(encoding: Encoding::ASCII_8BIT, capacity: target)
+      complete = true
+      while buffer.bytesize < target
+        chunk = input.read([READ_CHUNK_SIZE, target - buffer.bytesize].min)
+        if chunk.nil? || chunk.empty?
+          break
+        end
+        buffer << chunk.b
+      end
+      # If the primer filled exactly to target, we don't know whether
+      # there are more bytes. Assume not-complete — the streaming
+      # decoder will discover EOF naturally via subsequent reads.
+      complete = false if buffer.bytesize >= target
+      [buffer, complete]
+    end
+
+    # Wrap the streaming parts iterator so that no more than
+    # +@max_calls+ parts ever reach the dispatcher. The
+    # (max_calls+1)th part — if any — is replaced with a synthetic
+    # 413 PartError and iteration stops; the underlying decoder
+    # therefore never reads further bytes off the socket and we
+    # don't allocate dispatch work we'd just throw away.
+    def cap_at_max_calls(iterator)
+      return iterator if @max_calls.nil?
+      max = @max_calls
+      Enumerator.new do |y|
+        n = 0
+        iterator.each do |part|
+          n += 1
+          if n > max
+            y << MultipartDecoder::PartError.new(
+              status: 413,
+              reason: "batch truncated: max_calls (#{max}) exceeded"
+            )
+            break
+          end
+          y << part
+        end
+      end
     end
 
     def method_not_allowed
