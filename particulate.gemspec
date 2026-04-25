@@ -32,4 +32,5 @@ Gem::Specification.new do |spec|
   spec.add_development_dependency "minitest", "~> 5.0"
   spec.add_development_dependency "rake", "~> 13.0"
   spec.add_development_dependency "rails", "~> 8.0"
+  spec.add_development_dependency "puma", "~> 6.0"
 end
