@@ -8,6 +8,7 @@ require_relative "particulate/multipart_encoder"
 require_relative "particulate/multipart_decoder"
 require_relative "particulate/sequential_dispatcher"
 require_relative "particulate/thread_dispatcher"
+require_relative "particulate/fiber_dispatcher"
 require_relative "particulate/server"
 require_relative "particulate/client"
 
