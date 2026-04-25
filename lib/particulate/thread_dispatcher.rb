@@ -45,22 +45,33 @@ module Particulate
     def dispatch(jobs)
       return enum_for(:dispatch, jobs) unless block_given?
 
-      jobs_array = jobs.to_a
-      return if jobs_array.empty?
-
       queue = Thread::Queue.new
-      jobs_array.each do |job|
-        @pool.post do
-          queue << [:ok, job.call]
-        rescue StandardError => e
-          queue << [:err, e]
+      submitted = 0
+      submission_error = nil
+
+      # Iterate jobs lazily — each post happens as the source
+      # enumerable yields the next job. Pool workers can therefore
+      # start on early jobs while later ones are still being
+      # produced (e.g. by an in-progress multipart split).
+      begin
+        jobs.each do |job|
+          submitted += 1
+          @pool.post do
+            queue << [:ok, job.call]
+          rescue StandardError => e
+            queue << [:err, e]
+          end
         end
+      rescue StandardError => e
+        submission_error = e
       end
+
+      return if submitted.zero? && submission_error.nil?
 
       yield_error = nil
       pending_error = nil
 
-      jobs_array.size.times do
+      submitted.times do
         tag, payload = queue.pop
 
         # Once a yield has raised (e.g. EPIPE from the Rack stream),
@@ -82,6 +93,7 @@ module Particulate
       end
 
       raise yield_error if yield_error
+      raise submission_error if submission_error
       raise pending_error if pending_error
     end
 

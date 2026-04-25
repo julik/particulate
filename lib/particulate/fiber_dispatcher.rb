@@ -47,25 +47,35 @@ module Particulate
     def dispatch(jobs)
       return enum_for(:dispatch, jobs) unless block_given?
 
-      jobs_array = jobs.to_a
-      return if jobs_array.empty?
-
       Sync do |parent_task|
         queue = Async::Queue.new
         semaphore = Async::Semaphore.new(@max_concurrency, parent: parent_task)
+        submitted = 0
+        submission_error = nil
 
-        jobs_array.each do |job|
-          semaphore.async do
-            queue.enqueue([:ok, job.call])
-          rescue StandardError => e
-            queue.enqueue([:err, e])
+        # Lazy iteration: each fiber is spawned as the source
+        # enumerable yields its next job. The first fibers can
+        # therefore start running before later parts of a streaming
+        # multipart body have even been decoded.
+        begin
+          jobs.each do |job|
+            submitted += 1
+            semaphore.async do
+              queue.enqueue([:ok, job.call])
+            rescue StandardError => e
+              queue.enqueue([:err, e])
+            end
           end
+        rescue StandardError => e
+          submission_error = e
         end
+
+        next if submitted.zero? && submission_error.nil?
 
         yield_error = nil
         pending_error = nil
 
-        jobs_array.size.times do
+        submitted.times do
           tag, payload = queue.dequeue
 
           # Once a yield has raised, stop yielding — but keep
@@ -86,6 +96,7 @@ module Particulate
         end
 
         raise yield_error if yield_error
+        raise submission_error if submission_error
         raise pending_error if pending_error
       end
     end
