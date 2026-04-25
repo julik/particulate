@@ -3,27 +3,49 @@
 require "concurrent-ruby"
 
 module Particulate
-  # Concurrent dispatcher: runs each batch's jobs on a fixed-size thread
-  # pool and yields each result in completion order.
+  # Concurrent dispatcher: runs each batch's jobs on a fixed-size
+  # thread pool and yields each result in completion order.
   #
-  # Per-request scoping is the load-bearing property here. Every call to
-  # +#dispatch+ submits all jobs, waits until every one of them has
-  # terminated (either by returning a value or by rescuing a
-  # StandardError), and only then returns. There are no detached
-  # workers still running our business after dispatch returns. This
-  # holds even if the consumer block raises mid-iteration: we keep
-  # draining the result queue so that all in-flight jobs surface,
-  # then re-raise whatever came up.
+  # ==== Shared pool (the important behavioural property)
   #
-  # The worker callable rescues StandardError to guarantee the result
-  # queue receives exactly one item per submitted job. That is the
-  # contract anchor: +#dispatch+ pops N items for N jobs, and never
-  # blocks forever waiting for a missing one.
+  # The pool is constructed once when +ThreadDispatcher.new(...)+ is
+  # called — typically at middleware boot — and reused for every
+  # subsequent +#dispatch+ call. Unlike {FiberDispatcher} (which
+  # spins up a fresh reactor per request), **all outer requests
+  # served by the same dispatcher share the same pool**. Two Puma
+  # worker threads handling concurrent batches both push work into
+  # the same +@pool+; +max_threads+ is therefore a *process-wide*
+  # cap on in-flight sub-requests for this dispatcher, not a
+  # per-batch one.
   #
-  # In the typical Server::Body usage, +Server#dispatch_part+ already
-  # rescues per-call exceptions and produces a 500 multipart part.
-  # The worker rescue here is defense in depth for catastrophic
-  # paths (e.g. response encoding bugs).
+  # AR pool sizing under Puma is consequently simpler than for
+  # FiberDispatcher:
+  #
+  #   ar_pool >= max_threads + (other concurrent AR usage in the process)
+  #
+  # If you run several +Particulate::Server+ instances and want them
+  # to share a single thread budget, build a +Concurrent::ExecutorService+
+  # of your choosing and inject it via +pool:+ — see below.
+  #
+  # ==== Per-request scoping (the safety property)
+  #
+  # Every call to +#dispatch+ submits all jobs, waits until every
+  # one of them has terminated (either by returning a value or by
+  # rescuing a StandardError), and only then returns. There are no
+  # detached workers still running our business after dispatch
+  # returns. This holds even if the consumer block raises
+  # mid-iteration: we keep draining the result queue so that all
+  # in-flight jobs surface, then re-raise whatever came up.
+  #
+  # The worker callable rescues StandardError to guarantee the
+  # result queue receives exactly one item per submitted job. That
+  # is the contract anchor: +#dispatch+ pops N items for N jobs,
+  # and never blocks forever waiting for a missing one.
+  #
+  # In the typical Server::Body usage, +Server#dispatch_part+
+  # already rescues per-call exceptions and produces a 500
+  # multipart part. The worker rescue here is defense in depth for
+  # catastrophic paths (e.g. response encoding bugs).
   class ThreadDispatcher
     # @param max_threads [Integer] size of the auto-created
     #   FixedThreadPool. Ignored when +pool:+ is given.

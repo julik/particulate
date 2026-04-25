@@ -23,6 +23,24 @@ module Particulate
   # router. From the controller's perspective there is no
   # difference between a direct hit and a batched hit.
   #
+  # Dispatcher lifecycle: the +dispatcher:+ instance is constructed
+  # once when the middleware is +use+'d, and held for the lifetime
+  # of the process. It is shared across every Puma worker thread
+  # that hits this middleware. The two dispatchers behave
+  # differently under that sharing:
+  #
+  # - {ThreadDispatcher} holds a +Concurrent::FixedThreadPool+ that
+  #   is shared across all concurrent batches. +max_threads+ is a
+  #   process-wide cap.
+  # - {FiberDispatcher} holds nothing but a +max_concurrency+
+  #   number; the +Async::Reactor+ and +Async::Semaphore+ are
+  #   created fresh inside +Sync { ... }+ on every +#dispatch+
+  #   call. Two concurrent batches each get their own reactor;
+  #   +max_concurrency+ is a per-batch cap.
+  #
+  # See the dispatcher class docs for the AR-pool-sizing
+  # consequences of this distinction.
+  #
   # Path matching:
   #
   #   at: "/app/batch"            exact path match
