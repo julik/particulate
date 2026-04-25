@@ -88,6 +88,21 @@ module Particulate
 
     private
 
+    # Runs *inside the dispatcher's worker* — under ThreadDispatcher
+    # this is a pool worker thread, under FiberDispatcher a fiber
+    # spawned inside the JIT reactor, under SequentialDispatcher the
+    # Puma worker thread itself. Everything that depends on the
+    # subrequest's bytes happens here so that under concurrent
+    # dispatchers the work parallelizes:
+    #
+    # 1. HttpMessage.parse_request — request line, inner headers, body
+    # 2. EnvBuilder#build — Rack env construction
+    # 3. @inner_app.call — the actual Rails (or other) dispatch
+    # 4. ResponseEncoder.encode — Rack triple → embedded HTTP bytes
+    #
+    # The Puma worker thread only does the cheap upfront work in
+    # Server#call: reading rack.input, the multipart boundary split,
+    # and per-part outer MIME header parsing.
     def dispatch_part(outer_env, raw_part, _index)
       request = HttpMessage.parse_request(raw_part.body)
 
