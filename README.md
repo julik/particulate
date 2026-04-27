@@ -4,8 +4,8 @@
 
 `particulate` is a two-piece library shipped as one gem:
 
-- `Particulate::Server` / `Particulate::Middleware` — accept a `multipart/mixed` POST, parse each embedded HTTP request, dispatch it into a nested Rack app (typically the rest of your middleware chain), and re-multiplex the responses.
-- `Particulate::Client` — buffer N outbound HTTP requests, ship them as a single `multipart/mixed` POST, fan the multiplexed response back out to per-call callbacks as parts land.
+- **Server side** (`Particulate::Middleware` / `Particulate::Server`) — accept a `multipart/mixed` POST, parse each embedded HTTP request, dispatch it into the rest of your Rack app, and re-multiplex the responses.
+- **Client side** (`Particulate::Client`) — buffer N outbound HTTP requests, ship them as a single `multipart/mixed` POST, fan the multiplexed response back out to per-call callbacks as parts land.
 
 Both sides speak the `application/http`-inside-`multipart/mixed` protocol Google's batch endpoints use. The protocol is the contract; client and server can be used independently against any conforming peer.
 
@@ -15,11 +15,19 @@ Both sides speak the `application/http`-inside-`multipart/mixed` protocol Google
 gem "particulate"
 ```
 
-## Quick example: batched endpoints inside a Rails app
+---
 
-Most users want to expose a batch endpoint at, say, `/app/batch`, that fans out to the same controllers under `/app/...` that direct requests already hit. With the middleware that's three pieces of configuration; `routes.rb` doesn't need to know about batching at all.
+# Server
 
-**1. `config/boot.rb` — set the isolation level before Rails loads.**
+The server side of `particulate` is the piece that accepts a multipart batch POST and dispatches each embedded request into your application. Two ways to plug it in: as Rack middleware (recommended for Rails and most Rack apps), or as a mountable Rack app (for `config.ru`-style mounting or routes-based usage).
+
+## Rails: mount as middleware
+
+The middleware intercepts batch POSTs at a configurable path and dispatches each embedded sub-request back through the rest of the middleware chain — so embedded requests flow through `ActionDispatch::Executor`, session handling, CSRF, the Rails router, and land on the same controllers a direct request would hit. From the controllers' perspective, batch and direct requests are indistinguishable.
+
+Three pieces of configuration; `routes.rb` doesn't need to know about batching at all.
+
+### 1. `config/boot.rb` — set the isolation level before Rails loads
 
 ```ruby
 ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../Gemfile", __dir__)
@@ -36,9 +44,9 @@ ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
 
 This is required for `FiberDispatcher` to give each fiber its own `Current.*` slot, AR connection lease, and Rails Executor wrap. (If you're on Falcon, this is on by default.) For `ThreadDispatcher` you can leave the default `:thread`.
 
-**2. `config/database.yml` — size the AR pool to absorb the worst-case fanout.**
+### 2. `config/database.yml` — size the AR pool to absorb the worst-case fanout
 
-For `FiberDispatcher` (per-request reactor — see below):
+For `FiberDispatcher` (per-request reactor — see [Dispatchers](#dispatchers) below):
 
 ```yaml
 production:
@@ -52,9 +60,9 @@ production:
   pool: <%= ENV.fetch("RAILS_MAX_THREADS", 5).to_i + ENV.fetch("PARTICULATE_FANOUT", 10).to_i %>
 ```
 
-The two formulas differ because the dispatchers share resources differently. See `## Dispatchers` below.
+The two formulas differ because the dispatchers share resources differently. Details below.
 
-**3. `config/application.rb` — mount the middleware.**
+### 3. `config/application.rb` — mount the middleware
 
 ```ruby
 module YourApp
@@ -71,7 +79,7 @@ module YourApp
 end
 ```
 
-That's it. `routes.rb` can stay vanilla:
+That's it. `routes.rb` stays vanilla:
 
 ```ruby
 Rails.application.routes.draw do
@@ -83,26 +91,48 @@ Rails.application.routes.draw do
 end
 ```
 
-A client can now POST a multipart batch to `/app/batch`:
+A client can now POST a multipart batch to `/app/batch`, and each embedded `GET /app/users/1`, `POST /app/orders`, etc. lands on the matching controller. Per-call `Current.*` is reset between sub-requests because each one gets its own Rails Executor wrap. Per-call exceptions are reported as 500 parts in their own slot; the outer batch stays 200 unless the batch itself is malformed.
+
+### Path matching
+
+The middleware accepts one of `at:` (exact / regex / array) or `prefix:`:
+
+| Form | Matches |
+|---|---|
+| `at: "/app/batch"` | `/app/batch` only |
+| `at: %r{\A/app/v\d+/batch\z}` | `/app/v1/batch`, `/app/v2/batch`, … |
+| `at: ["/a/batch", %r{/v\d/batch}]` | any item matches (item-by-item type) |
+| `prefix: "/app/batch"` | `/app/batch` and `/app/batch/<anything>`, **not** `/app/batchcake` |
+
+The prefix variant honors a slash boundary; both `"/app/batch"` and `"/app/batch/"` produce the same matcher.
+
+## Mount as a Rack app
+
+If you'd rather mount the batch endpoint inside `config.ru` (or `Rack::URLMap`, or via Rails `mount` in `routes.rb`) — for routing visibility, URL helpers, or because your stack isn't middleware-shaped — `Particulate::Server` works as a plain Rack app with the same configuration:
 
 ```ruby
-client = Particulate::Client.new("https://yourapp.example.com/app/batch",
-                                 default_headers: {"Authorization" => "Bearer ..."})
+# config.ru
+require "particulate"
 
-results = client.batch do |b|
-  b.get("/app/users/1")          { |r| puts r.json["name"] }
-  b.post("/app/orders", json: {item_id: 42}) { |r| puts r.status }
-  b.delete("/app/sessions/abc")  { |r| raise "logout failed" unless r.ok? }
-end
+api = Rack::URLMap.new(
+  "/users"  => UsersApp,
+  "/orders" => OrdersApp,
+)
+
+run Rack::URLMap.new(
+  "/"      => HostApp,
+  "/batch" => Particulate::Server.new(api,
+                dispatcher: Particulate::ThreadDispatcher.new(max_threads: 8),
+                max_calls:  256,
+                allow_methods: %w[GET POST PUT PATCH DELETE]),
+)
 ```
 
-Each embedded request flows through the full middleware stack downstream of `Particulate::Middleware` — `ActionDispatch::Executor`, session handling, CSRF, the Rails router — and lands on `UsersController#show`, `OrdersController#create`, and `SessionsController#destroy` respectively. From the controllers' perspective the dispatch is indistinguishable from a direct HTTP hit. Per-call `Current.*` is reset between sub-requests because each one gets its own Rails Executor wrap.
-
-A per-call exception is reported as a 500 part in that call's slot; the outer batch stays 200 unless the batch itself is malformed.
+The server returns the multipart body as a Rack-Enumerable, yielding one chunk per inner part plus a final close delimiter. Because no `Content-Length` is set, Rack-compatible servers (Puma, Falcon, …) apply `Transfer-Encoding: chunked` automatically and flush each part to the wire as soon as it's produced. Works on both Rack 2.2+ and Rack 3 — no streaming-callable bodies required.
 
 ## Dispatchers
 
-Three dispatchers, three concurrency models. The middleware accepts whichever you pass via `dispatcher:`.
+Three dispatchers, three concurrency models. Pass whichever you want via `dispatcher:`.
 
 | Dispatcher | Concurrency | Where the work runs |
 |---|---|---|
@@ -110,7 +140,9 @@ Three dispatchers, three concurrency models. The middleware accepts whichever yo
 | `Particulate::ThreadDispatcher.new(max_threads: 5)` | preemptive | `Concurrent::FixedThreadPool` of N threads |
 | `Particulate::FiberDispatcher.new(max_concurrency: 25)` | cooperative | fibers under an `Async::Reactor` |
 
-The two concurrent dispatchers share resources very differently — and this matters when several outer batches are in flight simultaneously (i.e., a Puma worker pool serving multiple requests).
+The default — when you don't pass `dispatcher:` — is `SequentialDispatcher`. It imposes no thread- or fiber-safety contract on the inner app. Opt into concurrency explicitly.
+
+The two concurrent dispatchers share resources very differently — and this matters when several outer batches are in flight simultaneously (i.e. a Puma worker pool serving multiple requests).
 
 ### `ThreadDispatcher` shares one pool across all requests
 
@@ -149,37 +181,29 @@ puma_max_threads * max_concurrency
 
 This is by design. The whole point of `Sync { ... }` is that it doesn't impose a process-wide commitment beyond `IsolatedExecutionState.isolation_level = :fiber`. If you want a process-wide cap on fiber fanout, run on Falcon (where `Sync` reuses the ambient process-wide scheduler) or use `ThreadDispatcher` instead.
 
-### Default
+## Backstops
 
-`Particulate::Server.new` (and therefore `Particulate::Middleware`) defaults to `SequentialDispatcher` if you don't pass `dispatcher:`. This is the safest default — it imposes no thread- or fiber-safety contract on the inner app. Opt into concurrency explicitly.
+The server enforces three configurable caps (defaults shown):
 
-## Server (without middleware)
+| Setting | Default | What it protects against |
+|---|---|---|
+| `max_calls` | 256 | Pathological batches with millions of small parts |
+| `max_part_bytes` | 32 MiB | A single oversize part |
+| `max_body_bytes` | 256 MiB | Unbounded outer-body reads (OOM via huge or slow-chunked POST) |
 
-If you'd rather mount the batch endpoint as a Rack app — for routing visibility, URL helpers, or because your stack isn't middleware-shaped — `Particulate::Server` works as a plain Rack app:
+Any of them can be set to `nil` to disable. `max_part_bytes` and `max_body_bytes` are enforced *during streaming*: an oversize part is rejected at the cap mark, not the full-body mark. The decoder also rejects upfront if a declared `Content-Length` already exceeds the body cap, without reading any bytes off the socket.
 
-```ruby
-# config.ru
-require "particulate"
+Per-part decoding failures (size limit, malformed outer MIME headers) become 4xx response *parts* in that part's slot — sibling parts are unaffected. Whole-batch structural failures (no boundary, too many parts, missing/oversized declared `Content-Length`) return a non-200 outer response.
 
-api = Rack::URLMap.new(
-  "/users"  => UsersApp,
-  "/orders" => OrdersApp,
-)
+---
 
-run Rack::URLMap.new(
-  "/"      => HostApp,
-  "/batch" => Particulate::Server.new(api,
-                dispatcher: Particulate::ThreadDispatcher.new(max_threads: 8),
-                max_calls:  100,
-                allow_methods: %w[GET POST PUT PATCH DELETE]),
-)
-```
+# Client
 
-The server returns the multipart body as a Rack-Enumerable, yielding one chunk per inner part plus a final close delimiter. Because no `Content-Length` is set, Rack-compatible servers (Puma, Falcon, …) apply `Transfer-Encoding: chunked` automatically and flush each part to the wire as soon as it's produced. Works on both Rack 2.2+ and Rack 3 — no streaming-callable bodies required.
+The client side of `particulate` lets you bundle several HTTP calls into one round trip and consume their responses as they arrive. Two API surfaces — block form and incremental form — both backed by the same streaming decoder.
 
-## Client
+## Block form
 
-Block form (callbacks fire as parts land):
+Each call gets its own callback. Callbacks fire **as parts land on the wire**, not after the full response is buffered:
 
 ```ruby
 client = Particulate::Client.new("https://api.example.com/batch",
@@ -193,32 +217,81 @@ end
 # results: Array<Particulate::Client::Result> in submission order.
 ```
 
-Or build the batch incrementally:
+`results` is an array indexed by submission order — `results[0]` is the user fetch, regardless of which call's callback fired first.
+
+Each `Result` exposes:
+
+```ruby
+result.status           # Integer  (e.g. 200)
+result.ok?              # true/false based on 2xx
+result.body             # String   (the embedded HTTP body)
+result.headers          # Particulate::HttpMessage::Headers
+result.header("Etag")   # case-insensitive lookup
+result.json             # parsed JSON, memoized; raises on non-JSON
+result.call             # the originating Particulate::Client::Call
+```
+
+## Incremental form
+
+Build the batch over multiple statements, attach callbacks after the fact, send it explicitly:
 
 ```ruby
 batch = client.batch
 user_call  = batch.get("/users/1")
 order_call = batch.post("/orders", json: {item_id: 42})
+
+# Attach a callback after construction:
+user_call.on_response { |r| Rails.logger.info("user: #{r.json["name"]}") }
+
+# Send when ready:
 results = client.send!(batch)
 ```
 
-The client's multipart decoder is Content-Length-aware: each part fires its callback as soon as its declared bytes have arrived on the wire, **without** waiting for the next part's leading boundary to delimit it. With a streaming server (the default) and a slow + fast call in the same batch, the fast callback fires when the fast call returns — not when the slow one finishes.
+This is the pattern to use when batch construction is conditional or scattered across several methods, or when you want to hold call references for later result correlation.
 
-## Backstops
+## Streaming behaviour
 
-The server enforces three configurable caps (defaults shown):
+The client's multipart decoder is `Content-Length`-aware: each part fires its callback as soon as its declared bytes arrive on the wire, **without** waiting for the next part's leading boundary to delimit it. With a streaming server (the default) and a slow + fast call in the same batch, the fast callback fires when the fast call returns — not when the slow one finishes.
 
-| Setting | Default | What it protects against |
-|---|---|---|
-| `max_calls` | 256 | Pathological batches with millions of small parts |
-| `max_part_bytes` | 32 MiB | A single oversize part |
-| `max_body_bytes` | 256 MiB | Unbounded outer-body reads (OOM via huge or slow-chunked POST) |
+```
+client sends 2-call batch with /fast (returns at 0 ms) + /slow (returns at 50 ms):
 
-Any of them can be set to `nil` to disable. `max_part_bytes` and `max_body_bytes` are enforced *during streaming*: an oversize part is rejected at the cap mark, not the full-body mark. The `Content-Length`-aware decoder also rejects upfront if a declared `Content-Length` already exceeds the body cap, without reading any bytes off the socket.
+  37.4 ms   server: inner /fast returns
+  37.5 ms   client: CALLBACK fast            ← fires immediately, doesn't wait for /slow
+  91.0 ms   server: inner /slow returns
+  91.3 ms   client: CALLBACK slow
+```
 
-Per-part decoding failures (size limit, malformed outer MIME headers) become 4xx response *parts* in that part's slot — sibling parts are unaffected. Whole-batch structural failures (no boundary, too many parts) return a non-200 outer response.
+## Transports
 
-## Protocol
+Two transports ship in the box:
+
+- `Particulate::Client::Transports::NetHttp` — default; uses `Net::HTTP` with a worker thread that bridges Net::HTTP's push-based `read_body` into a pull-based chunk Enumerator for the streaming decoder.
+- `Particulate::Client::Transports::Rack` — drives a Rack app directly (without an HTTP server), useful for in-process tests against your own `Particulate::Server`. Bypasses `Rack::MockRequest` so the wrapped Server's lazy Body is consumed lazily in step with client callbacks.
+
+Pass a transport via the `transport:` kwarg if you want to override:
+
+```ruby
+client = Particulate::Client.new(
+  "http://example.test/batch",
+  transport: Particulate::Client::Transports::Rack.new(my_rack_app)
+)
+```
+
+## Default headers and per-call overrides
+
+Headers passed to `Client.new(default_headers:)` are sent on the **outer** batch request. They also propagate to each embedded call (so per-call calls inherit `Authorization`, `User-Agent`, etc.) — except for `Authorization` and `Content-Type`, which the embedded calls own per-call. Embedded calls can override anything via the `headers:` kwarg:
+
+```ruby
+client.batch do |b|
+  b.get("/users/1")                                                  # uses outer Authorization
+  b.get("/users/2", headers: {"Authorization" => "Bearer other"})    # override per call
+end
+```
+
+---
+
+# Protocol
 
 The wire shape mirrors Google's batch endpoints:
 
