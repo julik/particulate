@@ -41,7 +41,9 @@ class MiddlewareTest < Minitest::Test
   end
 
   def post(stack, path, body: "", content_type: "application/json")
-    Rack::MockRequest.new(stack).post(path, input: body, "CONTENT_TYPE" => content_type)
+    # A streaming body runs when MockResponse#body is read; read it so the
+    # downstream hits the assertions look at have happened.
+    Rack::MockRequest.new(stack).post(path, input: body, "CONTENT_TYPE" => content_type).tap(&:body)
   end
 
   def get(stack, path)

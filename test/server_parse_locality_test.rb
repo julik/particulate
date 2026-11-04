@@ -71,7 +71,7 @@ class ServerParseLocalityTest < Minitest::Test
         "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}"
       )
       _status, _headers, response_body = @server.call(env)
-      response_body.each { |_| } # drain so all jobs run
+      Particulate.each_chunk(response_body) { |_| } # drain so all jobs run
     end
 
     # Sanity: parsing did happen.
@@ -104,7 +104,7 @@ class ServerParseLocalityTest < Minitest::Test
         "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}"
       )
       _status, _headers, response_body = server.call(env)
-      response_body.each { |_| }
+      Particulate.each_chunk(response_body) { |_| }
     end
 
     assert_equal 2, threads_seen.size

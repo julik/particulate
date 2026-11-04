@@ -48,7 +48,7 @@ class ServerLimitsTest < Minitest::Test
 
   def decode_response(headers, response_body)
     boundary = Particulate::Protocol.extract_boundary(headers["content-type"])
-    full = response_body.each.to_a.join
+    full = Particulate.each_chunk(response_body).to_a.join
     Particulate::MultipartDecoder.decode(full, boundary: boundary)
   end
 
@@ -162,7 +162,7 @@ class ServerLimitsTest < Minitest::Test
     server = Particulate::Server.new(@inner, max_part_bytes: nil)
     status, _headers, response_body = call_server(server, body, encoder.boundary)
     assert_equal 200, status
-    parts = response_body.each.to_a
+    parts = Particulate.each_chunk(response_body).to_a
     refute_empty parts
   end
 
@@ -182,7 +182,7 @@ class ServerLimitsTest < Minitest::Test
 
     status, headers, response_body = call_server(server, body, boundary)
     assert_equal 413, status
-    full = response_body.each.to_a.join
+    full = Particulate.each_chunk(response_body).to_a.join
     assert_includes full, "max_body_bytes"
     refute_equal "multipart/mixed", headers["content-type"][/\Amultipart\/mixed/]&.then { "multipart/mixed" }
   end
@@ -216,7 +216,7 @@ class ServerLimitsTest < Minitest::Test
     )
     status, _headers, response_body = server.call(env)
     assert_equal 413, status
-    assert_includes response_body.each.to_a.join, "Content-Length"
+    assert_includes Particulate.each_chunk(response_body).to_a.join, "Content-Length"
     assert_empty read_spy, "we should reject before touching rack.input"
   end
 

@@ -53,7 +53,7 @@ class ServerTest < Minitest::Test
   def post(body, content_type: nil, method: "POST")
     Rack::MockRequest.new(@server).request(method, "/batch",
       input: body,
-      "CONTENT_TYPE" => content_type)
+      "CONTENT_TYPE" => content_type).tap(&:body)
   end
 
   def decode_response(res)
@@ -90,7 +90,7 @@ class ServerTest < Minitest::Test
 
     err_seen = []
     server = Particulate::Server.new(@inner, on_error: ->(_req, e) { err_seen << e.message })
-    res = Rack::MockRequest.new(server).post("/batch", input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
+    res = mock_post("/batch", server: server, input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
 
     assert_equal 200, res.status
     parts = decode_response(res).map { |p| H.parse_response(p.body) }
@@ -105,12 +105,12 @@ class ServerTest < Minitest::Test
   end
 
   def test_rejects_wrong_content_type
-    res = Rack::MockRequest.new(@server).post("/batch", input: "x", "CONTENT_TYPE" => "application/json")
+    res = mock_post("/batch", input: "x", "CONTENT_TYPE" => "application/json")
     assert_equal 415, res.status
   end
 
   def test_rejects_missing_boundary
-    res = Rack::MockRequest.new(@server).post("/batch", input: "x", "CONTENT_TYPE" => "multipart/mixed")
+    res = mock_post("/batch", input: "x", "CONTENT_TYPE" => "multipart/mixed")
     assert_equal 400, res.status
   end
 
@@ -118,7 +118,7 @@ class ServerTest < Minitest::Test
     server = Particulate::Server.new(@inner, max_calls: 2)
     requests = 3.times.map { |i| H::Request.new(method: "GET", request_target: "/x#{i}", headers: [["Host", "ex"]]) }
     body, boundary = make_batch_body(requests)
-    res = Rack::MockRequest.new(server).post("/batch", input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
+    res = mock_post("/batch", server: server, input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
     assert_equal 400, res.status
     assert_includes res.body, "max_calls"
   end
@@ -127,7 +127,7 @@ class ServerTest < Minitest::Test
     server = Particulate::Server.new(@inner, allow_methods: %w[GET])
     requests = [H::Request.new(method: "DELETE", request_target: "/x", headers: [["Host", "ex"]])]
     body, boundary = make_batch_body(requests)
-    res = Rack::MockRequest.new(server).post("/batch", input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
+    res = mock_post("/batch", server: server, input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
     assert_equal 200, res.status
     parts = decode_response(res).map { |p| H.parse_response(p.body) }
     assert_equal [405], parts.map(&:status)
@@ -166,7 +166,7 @@ class ServerTest < Minitest::Test
   def test_inherits_outer_server_metadata
     requests = [H::Request.new(method: "GET", request_target: "/probe", headers: [["Host", "ex"]])]
     body, boundary = make_batch_body(requests)
-    Rack::MockRequest.new(@server).post("/batch",
+    mock_post("/batch",
       input: body,
       "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}",
       "SERVER_NAME" => "api.example.com",
@@ -186,7 +186,7 @@ class ServerTest < Minitest::Test
     server = Particulate::Server.new(capture)
     requests = [H::Request.new(method: "GET", request_target: "/probe", headers: [["Host", "ex"]])]
     body, boundary = make_batch_body(requests)
-    Rack::MockRequest.new(server).post("/batch",
+    mock_post("/batch", server: server,
       input: body,
       "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}",
       "HTTP_AUTHORIZATION" => "Bearer outer-token")
@@ -199,7 +199,7 @@ class ServerTest < Minitest::Test
     server = Particulate::Server.new(capture, auth_inheritance: :strict)
     requests = [H::Request.new(method: "GET", request_target: "/probe", headers: [["Host", "ex"]])]
     body, boundary = make_batch_body(requests)
-    Rack::MockRequest.new(server).post("/batch",
+    mock_post("/batch", server: server,
       input: body,
       "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}",
       "HTTP_AUTHORIZATION" => "Bearer outer-token")
@@ -213,7 +213,7 @@ class ServerTest < Minitest::Test
     requests = [H::Request.new(method: "GET", request_target: "/probe",
       headers: [["Host", "ex"], ["Authorization", "Bearer inner-token"]])]
     body, boundary = make_batch_body(requests)
-    Rack::MockRequest.new(server).post("/batch",
+    mock_post("/batch", server: server,
       input: body,
       "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}",
       "HTTP_AUTHORIZATION" => "Bearer outer-token")
@@ -231,7 +231,7 @@ class ServerTest < Minitest::Test
       H::Request.new(method: "POST", request_target: "/orders", headers: [["Host", "ex"]])
     ]
     body, boundary = make_batch_body(requests)
-    res = Rack::MockRequest.new(server).post("/batch", input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
+    res = mock_post("/batch", server: server, input: body, "CONTENT_TYPE" => "multipart/mixed; boundary=#{boundary}")
 
     parts = decode_response(res).map { |p| H.parse_response(p.body) }
     assert_equal "users:/42", parts[0].body
@@ -258,5 +258,11 @@ class ServerTest < Minitest::Test
     res = post(body, content_type: "multipart/mixed; boundary=#{boundary}")
     parts = decode_response(res)
     assert_match(/<response-[0-9a-f-]+\+0>/, parts[0].headers["content-id"])
+  end
+
+  # MockResponse runs a streaming body only when #body is read; read it so
+  # the inner app has seen the request by the time a test looks.
+  def mock_post(path, server: @server, **options)
+    Rack::MockRequest.new(server).post(path, **options).tap(&:body)
   end
 end

@@ -66,7 +66,7 @@ class ServerThreadedTest < Minitest::Test
   end
 
   def collect_chunks(rack_body)
-    rack_body.each.to_a
+    Particulate.each_chunk(rack_body).to_a
   end
 
   def test_parts_arrive_in_completion_order_with_correct_correlation
@@ -119,7 +119,7 @@ class ServerThreadedTest < Minitest::Test
     body, boundary = make_batch_body(%w[/slow /slow /slow])
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     _status, _headers, rack_body = call_server(body, boundary)
-    rack_body.each { |_| } # drain
+    Particulate.each_chunk(rack_body) { |_| } # drain
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
     # Sequential lower bound is 0.15s; threaded should be < 0.12s.

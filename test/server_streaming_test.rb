@@ -57,11 +57,11 @@ class ServerStreamingTest < Minitest::Test
     status, _headers, response_body = call_server(body, boundary)
     assert_equal 200, status
 
-    # The body must respond to #each, but it should NOT be a single-element
-    # array containing the whole multipart body — that would defeat
-    # progressive delivery.
-    refute response_body.is_a?(Array), "body should be an Enumerable, not a buffered Array"
-    assert_respond_to response_body, :each
+    # The body is streamed (#call on Rack 3, #each on Rack 2.2); it must NOT
+    # be a single-element array containing the whole multipart body, which
+    # would defeat progressive delivery.
+    refute response_body.is_a?(Array), "body should stream, not be a buffered Array"
+    assert response_body.respond_to?(:call) || response_body.respond_to?(:each)
     assert_respond_to response_body, :close
   end
 
@@ -70,7 +70,7 @@ class ServerStreamingTest < Minitest::Test
     _status, _headers, response_body = call_server(body, boundary)
 
     chunks = []
-    response_body.each { |chunk| chunks << chunk }
+    Particulate.each_chunk(response_body) { |chunk| chunks << chunk }
 
     # 3 parts + 1 close delimiter = 4 chunks
     assert_equal 4, chunks.size
@@ -99,7 +99,7 @@ class ServerStreamingTest < Minitest::Test
     _status, _headers, response_body = call_server(body, boundary)
 
     seen_inner_paths_when_chunk_yielded = []
-    response_body.each do |_chunk|
+    Particulate.each_chunk(response_body) do |_chunk|
       # Snapshot the inner app's accumulated trace at the moment this
       # chunk landed. If the body is truly streaming, the trace grows
       # by one entry per chunk we receive (until the close delimiter).
@@ -117,7 +117,7 @@ class ServerStreamingTest < Minitest::Test
   def test_concatenated_chunks_form_a_valid_multipart_response
     body, boundary = make_batch_body(%w[/a /b])
     _status, headers, response_body = call_server(body, boundary)
-    full = response_body.each.to_a.join
+    full = Particulate.each_chunk(response_body).to_a.join
     response_boundary = Particulate::Protocol.extract_boundary(headers["content-type"])
 
     parts = Particulate::MultipartDecoder.decode(full, boundary: response_boundary)

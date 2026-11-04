@@ -64,7 +64,7 @@ class ServerFiberedTest < Minitest::Test
     status, headers, response_body = call_server(body, boundary)
     assert_equal 200, status
 
-    chunks = response_body.each.to_a
+    chunks = Particulate.each_chunk(response_body).to_a
     response_boundary = Particulate::Protocol.extract_boundary(headers["content-type"])
 
     assert_equal 4, chunks.size, "3 part chunks plus a close delimiter"
@@ -85,7 +85,7 @@ class ServerFiberedTest < Minitest::Test
     status, headers, response_body = call_server(body, boundary)
     assert_equal 200, status
 
-    full = response_body.each.to_a.join
+    full = Particulate.each_chunk(response_body).to_a.join
     response_boundary = Particulate::Protocol.extract_boundary(headers["content-type"])
     raw_parts = Particulate::MultipartDecoder.decode(full, boundary: response_boundary)
     by_index = raw_parts.each_with_object({}) { |raw, h| h[raw.call_index] = H.parse_response(raw.body) }
@@ -100,7 +100,7 @@ class ServerFiberedTest < Minitest::Test
     body, boundary = make_batch_body(%w[/slow /slow /slow])
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     _status, _headers, rack_body = call_server(body, boundary)
-    rack_body.each { |_| }
+    Particulate.each_chunk(rack_body) { |_| }
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
     assert elapsed < 0.12,

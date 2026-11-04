@@ -128,7 +128,7 @@ run Rack::URLMap.new(
 )
 ```
 
-The server returns the multipart body as a Rack-Enumerable, yielding one chunk per inner part plus a final close delimiter. Because no `Content-Length` is set, Rack-compatible servers (Puma, Falcon, …) apply `Transfer-Encoding: chunked` automatically and flush each part to the wire as soon as it's produced. Works on both Rack 2.2+ and Rack 3 — no streaming-callable bodies required.
+The server yields the multipart body one chunk per inner part plus a final close delimiter, and sets no `Content-Length`, so Rack-compatible servers (Puma, Falcon, …) apply `Transfer-Encoding: chunked` automatically and flush each part to the wire as soon as it's produced. On Rack 3 the body is a streaming body (`call(stream)`); on Rack 2.2 it is an Enumerable (`each`). The shape matters under Falcon: it drains Enumerable bodies through an `Enumerator`, whose fiber is not an Async task, and `FiberDispatcher` then fails with "attempt to yield on a not resumed fiber" after the 200 has gone out. Pass `streaming: false` to the server (or the middleware) to force the Enumerable body on a Rack 3 server that does not implement streaming bodies.
 
 ## Dispatchers
 

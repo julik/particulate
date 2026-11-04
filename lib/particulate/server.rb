@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
+require "rack"
 require_relative "server/env_builder"
 require_relative "server/response_encoder"
 require_relative "server/body"
+require_relative "server/streaming_body"
 
 module Particulate
   # Mountable Rack app that accepts a multipart/mixed batch POST and
@@ -70,6 +72,12 @@ module Particulate
     #   threaded or async-fiber variant for concurrent fanout.
     # @param on_error [Proc, nil] optional callback invoked as
     #   on_error.call(request, exception) when an inner call raises.
+    # @param streaming [Boolean, nil] whether to answer with a Rack 3
+    #   streaming body (+call(stream)+) instead of an Enumerable one.
+    #   +nil+, the default, picks streaming on Rack 3 and Enumerable on
+    #   Rack 2.2. See {StreamingBody} for why the shape matters under
+    #   Falcon; pass +false+ to keep the Enumerable body on a Rack 3
+    #   server that does not implement streaming bodies.
     def initialize(inner_app,
       max_calls: DEFAULT_MAX_CALLS,
       max_part_bytes: DEFAULT_MAX_PART_BYTES,
@@ -77,7 +85,8 @@ module Particulate
       allow_methods: DEFAULT_ALLOW_METHODS,
       auth_inheritance: :inherit,
       dispatcher: SequentialDispatcher.new,
-      on_error: nil)
+      on_error: nil,
+      streaming: nil)
       @inner_app = inner_app
       @max_calls = max_calls
       @max_part_bytes = max_part_bytes
@@ -86,6 +95,14 @@ module Particulate
       @env_builder = EnvBuilder.new(auth_inheritance: auth_inheritance)
       @dispatcher = dispatcher
       @on_error = on_error
+      @streaming = streaming.nil? ? Server.rack3? : streaming
+    end
+
+    # Rack 3 servers must support streaming bodies; Rack 2.2 ones only
+    # +each+. The Rack gem the host loads is the contract we have.
+    # @return [Boolean]
+    def self.rack3?
+      Gem::Version.new(Rack.release) >= Gem::Version.new("3")
     end
 
     def call(env)
@@ -163,6 +180,7 @@ module Particulate
       # Deliberately no Content-Length: lets Rack-compatible servers
       # apply Transfer-Encoding: chunked automatically and flush each
       # part as we yield it.
+      body = StreamingBody.new(body) if @streaming
       [200, {"content-type" => encoder.content_type}, body]
     rescue Particulate::BodyTooLargeError => e
       payload_too_large(e.message)

@@ -50,13 +50,14 @@ module Particulate
           env
         end
 
-        # Wrap the Rack body's +#each+ in an Enumerator so callers
-        # can pull chunks one at a time. Lazy: the body's #each
-        # only runs as the consumer iterates the Enumerator.
+        # Wrap the Rack body in an Enumerator so callers can pull chunks
+        # one at a time, whichever shape it has (+each+, or the Rack 3
+        # +call(stream)+ the server answers with by default). Lazy: the
+        # body only runs as the consumer iterates the Enumerator.
         # Idempotent close: we call it once after iteration drains.
         def body_chunks_for(response_body)
           Enumerator.new do |y|
-            response_body.each { |chunk| y << chunk }
+            Particulate.each_chunk(response_body) { |chunk| y << chunk }
           ensure
             response_body.close if response_body.respond_to?(:close)
           end
